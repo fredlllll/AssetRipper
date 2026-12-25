@@ -11,11 +11,15 @@ using System.Runtime.CompilerServices;
 
 namespace AssetRipper.Export.Modules.Models;
 
-internal static class GlbSubMeshBuilder
+public static class GlbSubMeshBuilder
 {
 	public static IMeshBuilder<MaterialBuilder> BuildSubMeshes(ArraySegment<ValueTuple<ISubMesh, MaterialBuilder>> subMeshes, bool is16BitIndices, MeshData meshData, Transformation transform, Transformation inverseTransform)
 	{
 		BuildSubMeshParameters parameters = new BuildSubMeshParameters(subMeshes, is16BitIndices, meshData, transform, inverseTransform);
+		if (subMeshes.Count > 0 && subMeshes.All(static pair => IsRockCliff09(pair.Item2)))
+		{
+			return BuildRockCliff09SubMeshes(parameters);
+		}
 		switch (meshData.GetMeshType())
 		{
 			case GlbMeshType.Position | GlbMeshType.Empty | GlbMeshType.Empty:
@@ -125,6 +129,41 @@ internal static class GlbSubMeshBuilder
 			default:
 				throw new ArgumentOutOfRangeException(nameof(meshData), meshData.GetMeshType(), "Mesh type not supported.");
 		}
+	}
+
+	private static bool IsRockCliff09(MaterialBuilder material) =>
+		material.Name.Contains("TRN_RockCliff_09", StringComparison.OrdinalIgnoreCase)
+		&& !material.Name.Contains("Snow", StringComparison.OrdinalIgnoreCase);
+
+	private static IMeshBuilder<MaterialBuilder> BuildRockCliff09SubMeshes(BuildSubMeshParameters parameters)
+	{
+		return parameters.MeshData.GetMeshType() switch
+		{
+			GlbMeshType.Position | GlbMeshType.Color1Texture1 | GlbMeshType.Empty => BuildSubMeshes<VertexPosition, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormal | GlbMeshType.Color1Texture1 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormal, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormalTangent | GlbMeshType.Color1Texture1 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormalTangent, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.Position | GlbMeshType.Color1Texture2 | GlbMeshType.Empty => BuildSubMeshes<VertexPosition, VertexTexture2, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormal | GlbMeshType.Color1Texture2 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormal, VertexTexture2, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormalTangent | GlbMeshType.Color1Texture2 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormalTangent, VertexTexture2, VertexEmpty>(parameters),
+			GlbMeshType.Position | GlbMeshType.Color1TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPosition, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormal | GlbMeshType.Color1TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormal, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormalTangent | GlbMeshType.Color1TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormalTangent, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.Position | GlbMeshType.TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPosition, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormal | GlbMeshType.TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormal, VertexTexture1, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormalTangent | GlbMeshType.TextureN | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormalTangent, VertexTexture1, VertexEmpty>(parameters),
+			_ => BuildSubMeshesForMeshType(parameters),
+		};
+	}
+
+	private static IMeshBuilder<MaterialBuilder> BuildSubMeshesForMeshType(BuildSubMeshParameters parameters)
+	{
+		return parameters.MeshData.GetMeshType() switch
+		{
+			GlbMeshType.Position | GlbMeshType.Color1 | GlbMeshType.Empty => BuildSubMeshes<VertexPosition, VertexEmpty, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormal | GlbMeshType.Color1 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormal, VertexEmpty, VertexEmpty>(parameters),
+			GlbMeshType.PositionNormalTangent | GlbMeshType.Color1 | GlbMeshType.Empty => BuildSubMeshes<VertexPositionNormalTangent, VertexEmpty, VertexEmpty>(parameters),
+			_ => throw new ArgumentOutOfRangeException(nameof(parameters), parameters.MeshData.GetMeshType(), "Rock cliff mesh type with vertex colors is not supported."),
+		};
 	}
 
 	private static MeshBuilder<TvG, TvM, TvS> BuildSubMeshes<TvG, TvM, TvS>(BuildSubMeshParameters parameters)

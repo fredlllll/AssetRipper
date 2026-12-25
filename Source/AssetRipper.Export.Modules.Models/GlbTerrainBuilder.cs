@@ -43,7 +43,7 @@ public static class GlbTerrainBuilder
 		{
 			for (int x = 0; x < w; x++)
 			{
-				Vector3 pos = new Vector3(-(startY + y), tData[startX + x, startY + y], startX + x) * meshScale;
+				Vector3 pos = new Vector3(startX + x, tData[startX + x, startY + y], startY + y) * meshScale;
 				Vector2 uv = new Vector2(x, y) * uvScale;
 				vertices[y * w + x] = new VertexBuilder<VertexPosition, VertexTexture1, VertexEmpty>(new VertexPosition(pos), new VertexTexture1(uv));
 			}

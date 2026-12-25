@@ -22,11 +22,31 @@ using SharpGLTF.Materials;
 using SharpGLTF.Memory;
 using SharpGLTF.Scenes;
 using System.Buffers;
+using System.Numerics;
 
 namespace AssetRipper.Export.Modules.Models;
 
+/// <summary>
+/// One renderable mesh with the world transform that has to be applied by the
+/// consumer. Unlike the whole-scene exporter this keeps the scene hierarchy out
+/// of the result, which is what the streamed viewer package needs: every cell
+/// can place its meshes directly with a single transform.
+/// </summary>
+public readonly record struct GlbDrawMesh(
+	string Name,
+	IMeshBuilder<MaterialBuilder> Mesh,
+	Matrix4x4 WorldMatrix,
+	int Lod);
+
 public static class GlbLevelBuilder
 {
+	/// <summary>
+	/// When false, omit lower-detail Unity LOD children. The original exporter
+	/// emitted every LOD simultaneously because glTF has no runtime LODGroup
+	/// equivalent in this scene export path.
+	/// </summary>
+	public static bool IncludeAllLods { get; set; }
+
 	public static SceneBuilder Build(IEnumerable<IUnityObjectBase> assets, bool isScene)
 	{
 		SceneBuilder sceneBuilder = new();
@@ -52,10 +72,184 @@ public static class GlbLevelBuilder
 		return sceneBuilder;
 	}
 
+	/// <summary>
+	/// Yields every visual mesh in the scene as an independent draw item with a
+	/// world-space transform. Materials are cached for the whole enumeration so
+	/// all draw items share the same <see cref="MaterialBuilder"/> instances.
+	/// </summary>
+	public static IEnumerable<GlbDrawMesh> BuildDrawMeshes(IEnumerable<IUnityObjectBase> assets, bool includeAllLods)
+	{
+		BuildParameters parameters = new(isScene: true);
+		HashSet<IUnityObjectBase> exportedAssets = new();
+
+		foreach (IUnityObjectBase asset in assets)
+		{
+			if (exportedAssets.Contains(asset) || asset is not (IGameObject or IComponent))
+			{
+				continue;
+			}
+
+			IGameObject root = GetRoot(asset);
+			foreach (GlbDrawMesh drawMesh in CollectDrawMeshes(
+				parameters,
+				root.GetTransform(),
+				Transformation.Identity,
+				Transformation.Identity,
+				Matrix4x4.Identity,
+				includeAllLods))
+			{
+				yield return drawMesh;
+			}
+
+			foreach (IEditorExtension exportedAsset in root.FetchHierarchy())
+			{
+				exportedAssets.Add(exportedAsset);
+			}
+		}
+	}
+
+	private static IEnumerable<GlbDrawMesh> CollectDrawMeshes(
+		BuildParameters parameters,
+		ITransform transform,
+		Transformation parentGlobalTransform,
+		Transformation parentGlobalInverseTransform,
+		Matrix4x4 parentGltfWorldMatrix,
+		bool includeAllLods)
+	{
+		IGameObject? gameObject = transform.GameObject_C4P;
+		if (gameObject is null || ShouldSkipForVisualization(gameObject.Name, includeAllLods))
+		{
+			yield break;
+		}
+
+		int lod = GetLodLevel(gameObject.Name);
+		if (!includeAllLods && lod > 0)
+		{
+			yield break;
+		}
+
+		Transformation localTransform = transform.ToTransformation();
+		Transformation localInverseTransform = transform.ToInverseTransformation();
+		Transformation globalTransform = localTransform * parentGlobalTransform;
+		Transformation globalInverseTransform = parentGlobalInverseTransform * localInverseTransform;
+
+		Matrix4x4 localGltfMatrix = Matrix4x4.CreateScale(transform.LocalScale_C4.X, transform.LocalScale_C4.Y, transform.LocalScale_C4.Z)
+			* Matrix4x4.CreateFromQuaternion(GlbCoordinateConversion.ToGltfQuaternionConvert(transform.LocalRotation_C4))
+			* Matrix4x4.CreateTranslation(GlbCoordinateConversion.ToGltfVector3Convert(transform.LocalPosition_C4));
+		Matrix4x4 gltfWorldMatrix = localGltfMatrix * parentGltfWorldMatrix;
+
+		if (gameObject.TryGetComponent(out IMeshFilter? meshFilter)
+			&& meshFilter.TryGetMesh(out IMesh? mesh)
+			&& mesh.IsSet()
+			&& parameters.TryGetOrMakeMeshData(mesh, out MeshData meshData)
+			&& gameObject.TryGetComponent(out IRenderer? renderer))
+		{
+			bool dynamic = ReferencesDynamicMesh(renderer);
+			IMeshBuilder<MaterialBuilder>? meshBuilder = BuildMeshBuilder(
+				parameters,
+				mesh,
+				meshData,
+				renderer,
+				dynamic,
+				globalTransform,
+				globalInverseTransform);
+			if (meshBuilder is not null)
+			{
+				yield return new GlbDrawMesh(gameObject.Name, meshBuilder, gltfWorldMatrix, lod);
+			}
+		}
+
+		foreach (ITransform childTransform in transform.Children_C4P.WhereNotNull())
+		{
+			foreach (GlbDrawMesh child in CollectDrawMeshes(
+				parameters,
+				childTransform,
+				localTransform * parentGlobalTransform,
+				parentGlobalInverseTransform * localInverseTransform,
+				gltfWorldMatrix,
+				includeAllLods))
+			{
+				yield return child;
+			}
+		}
+	}
+
+	private static int GetLodLevel(string name)
+	{
+		int marker = name.LastIndexOf("_LOD", StringComparison.OrdinalIgnoreCase);
+		if (marker >= 0 && marker + 4 < name.Length && name[marker + 4] is >= '0' and <= '9')
+		{
+			return name[marker + 4] - '0';
+		}
+
+		return 0;
+	}
+
+	private static IMeshBuilder<MaterialBuilder>? BuildMeshBuilder(
+		BuildParameters parameters,
+		IMesh mesh,
+		MeshData meshData,
+		IRenderer renderer,
+		bool dynamic,
+		Transformation globalTransform,
+		Transformation globalInverseTransform)
+	{
+		AccessListBase<ISubMesh> subMeshes = mesh.SubMeshes;
+		MaterialList materialList = new(renderer);
+		if (dynamic)
+		{
+			(ISubMesh, MaterialBuilder)[] subMeshArray = ArrayPool<(ISubMesh, MaterialBuilder)>.Shared.Rent(subMeshes.Count);
+			try
+			{
+				for (int i = 0; i < subMeshes.Count; i++)
+				{
+					subMeshArray[i] = (subMeshes[i], parameters.GetOrMakeMaterial(materialList[i]));
+				}
+
+				return GlbSubMeshBuilder.BuildSubMeshes(
+					new ArraySegment<(ISubMesh, MaterialBuilder)>(subMeshArray, 0, subMeshes.Count),
+					mesh.Is16BitIndices(),
+					meshData,
+					Transformation.Identity,
+					Transformation.Identity);
+			}
+			finally
+			{
+				ArrayPool<(ISubMesh, MaterialBuilder)>.Shared.Return(subMeshArray);
+			}
+		}
+
+		int[] subsetIndices = GetSubsetIndices(renderer);
+		(ISubMesh, MaterialBuilder)[] array = ArrayPool<(ISubMesh, MaterialBuilder)>.Shared.Rent(subsetIndices.Length);
+		try
+		{
+			for (int i = 0; i < subsetIndices.Length; i++)
+			{
+				array[i] = (subMeshes[subsetIndices[i]], parameters.GetOrMakeMaterial(materialList[i]));
+			}
+
+			return GlbSubMeshBuilder.BuildSubMeshes(
+				new ArraySegment<(ISubMesh, MaterialBuilder)>(array, 0, subsetIndices.Length),
+				mesh.Is16BitIndices(),
+				meshData,
+				globalInverseTransform,
+				globalTransform);
+		}
+		finally
+		{
+			ArrayPool<(ISubMesh, MaterialBuilder)>.Shared.Return(array);
+		}
+	}
+
 	private static void AddGameObjectToScene(SceneBuilder sceneBuilder, BuildParameters parameters, NodeBuilder? parentNode, Transformation parentGlobalTransform, Transformation parentGlobalInverseTransform, ITransform transform)
 	{
 		IGameObject? gameObject = transform.GameObject_C4P;
 		if (gameObject is null)
+		{
+			return;
+		}
+
+		if (ShouldSkipForVisualization(gameObject.Name, IncludeAllLods))
 		{
 			return;
 		}
@@ -99,6 +293,33 @@ public static class GlbLevelBuilder
 		{
 			AddGameObjectToScene(sceneBuilder, parameters, node, localTransform * parentGlobalTransform, parentGlobalInverseTransform * localInverseTransform, childTransform);
 		}
+	}
+
+	private static bool ShouldSkipForVisualization(string name, bool includeAllLods)
+	{
+		if (name.Contains("shadow", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("shadow_caster", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("impostor", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("collision", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("collider", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("navmesh", StringComparison.OrdinalIgnoreCase))
+		{
+			return true;
+		}
+
+		if (includeAllLods)
+		{
+			return false;
+		}
+
+		int marker = name.IndexOf("_LOD", StringComparison.OrdinalIgnoreCase);
+		if (marker < 0)
+		{
+			return false;
+		}
+
+		int digit = marker + 4;
+		return digit < name.Length && name[digit] >= '1' && name[digit] <= '9';
 	}
 
 	private static void AddDynamicMeshToScene(SceneBuilder sceneBuilder, BuildParameters parameters, NodeBuilder node, IMesh mesh, MeshData meshData, MaterialList materialList)
